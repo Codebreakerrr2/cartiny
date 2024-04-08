@@ -10,9 +10,8 @@ TinycarViewController::~TinycarViewController() {
 }
 
 void TinycarViewController::show() {
-    ImGui::Begin("Tinycar");
     //////// CONTROL
-    ImGui::SeparatorText("Control");
+    ImGui::SeparatorText("Tinycar Control");
     if (gamepadAvailable) {
         showAxis("Forward", &forward, 0.0f, 1.0f);
         showAxis("Reverse", &reverse, 0.0f, 1.0f);
@@ -40,7 +39,7 @@ void TinycarViewController::show() {
     lightOff = ImGui::Button("Off");
 
     //////// TELEMETRY
-    ImGui::SeparatorText("Telemetry"); 
+    ImGui::SeparatorText("Tinycar Telemetry"); 
 
     if (tinycar->isAlive()) {
         ImGui::TextColored(ImVec4(0, 1, 0, 1), "online");
@@ -64,7 +63,6 @@ void TinycarViewController::show() {
     ImGui::Text("Packet Loss: %d%%", lastTelemetry.packet_loss_percentage);
     ImGui::Text("Packets per Frame: %d", lastTelemetry.packets_per_frame);
     ImGui::Text("Frame Latency: %d ms", lastTelemetry.frame_latency);
-    ImGui::End();
 }
 
 void TinycarViewController::readGamepadInput() {

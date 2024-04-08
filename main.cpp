@@ -58,9 +58,6 @@ std::shared_ptr<nn_config_t> nnConfig;
 std::shared_ptr<Recorder> recorder;
 std::shared_ptr<Tinycar> tinycar;
 
-
-bool doLaneDetection = false;
-
 // view controller
 std::unique_ptr<TinycarViewController> tinycarViewController;
 
@@ -93,22 +90,6 @@ int prepareNNRuntime(std::shared_ptr<nn_config_t> config) {
         config->outputMats[i] = cv::Mat(inputSize, CV_8UC1);
     }
     return 0;
-}
-
-void setupViewController() {
-    tinycarViewController = std::make_unique<TinycarViewController>(tinycar);
-}
-
-void parseEnvVariables() {
-     // setting NN runtime
-    if (getEnv("COREML")) {
-        Logger::info("Using CoreML as NN runtime");
-        nnRuntime = std::make_shared<NNCoreML>();
-    } else {
-        // TODO: add default NN runtime (probably CPU?)
-        Logger::info("Using CoreML as NN runtime");
-        nnRuntime = std::make_shared<NNCoreML>();
-    }
 }
 
 int parseProcessArguments(int argc, char** argv) {
@@ -157,14 +138,24 @@ int parseProcessArguments(int argc, char** argv) {
     char* model_path = getCmdOption(argv, argv + argc, "-m");
     if (model_path) {
         std::string model_file = std::string(model_path);
-        if (nnRuntime->loadModel(model_file) < 0) {
-            Logger::error("Could not load model: " + std::string(model_file));
+        std::string model_file_extension = model_file.substr(model_file.find_last_of(".") + 1);
+        if (model_file_extension == "mlmodel" || model_file_extension == "mlpackage") {
+            Logger::info("Using CoreML as NN backend");
+            nnRuntime = std::make_shared<NNCoreML>();
+        } else {
+            Logger::error("Model file extension not supported: " + model_file_extension);
             return EXIT_FAILURE;
         }
-        if (prepareNNRuntime(nnConfig) != 0) {
-            return EXIT_FAILURE;
+        // if nnRuntime is set, load model_file
+        if (nnRuntime != nullptr) {
+            if (nnRuntime->loadModel(model_file) < 0) {
+                Logger::error("Could not load model: " + std::string(model_file));
+                return EXIT_FAILURE;
+            }
+            if (prepareNNRuntime(nnConfig) != 0) {
+                return EXIT_FAILURE;
+            }
         }
-        doLaneDetection = true;
     }
 
     return 0;
@@ -177,14 +168,14 @@ int main(int argc, char** argv) {
     nv::DrawList::getInstance().loadState();
 
     recorder = std::make_shared<Recorder>();
-
     nnConfig = std::make_shared<nn_config_t>();
-    parseEnvVariables();
+
     if (parseProcessArguments(argc, argv) != 0) {
         return EXIT_FAILURE;
     }
+
     if (providerType == ProviderType::TINYCAR) {
-        setupViewController();
+        tinycarViewController = std::make_unique<TinycarViewController>(tinycar);
     }
     // only used for video provider
     int currentPlaybackSliderPosition = 0;
@@ -193,55 +184,6 @@ int main(int argc, char** argv) {
     // Loop sections: Tinycar Control, Video Playback Control, NN Execution
     while (!glfwWindowShouldClose(window)) {
         frameStart();
-        //////////  Tinycar Control
-        // show Tinycar window if tinycar provider is used
-        if (providerType == ProviderType::TINYCAR) {
-            // read gamepad input
-            tinycarViewController->readGamepadInput();
-            tinycarViewController->sendControlMessage();
-            // show tinycar view controller
-            tinycarViewController->show();
-        }
-
-        // show playback control if video provider is used
-        if (providerType == ProviderType::VIDEO) {
-            // static cast provider to video provider
-            auto videoProvider = std::static_pointer_cast<FileVideoProvider>(imageProvider);
-            int frameCount = videoProvider->getVideoLength();
-            ImGui::Begin("Playback Control");
-            if (ImGui::Button("Play")) {
-                videoProvider->resume();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Pause")) {
-                videoProvider->stop();
-            }
-            ImGui::SameLine();
-            if (ImGui::SliderInt("Timeline", &currentPlaybackSliderPosition, 0, frameCount)) {
-                videoProvider->gotoFrame(currentPlaybackSliderPosition);
-            }
-            ImGui::End();
-        }
-
-        // show recorder
-        ImGui::Begin("Recorder");
-        if (recorder->isRecordingVideo()) {
-            ImGui::Text("Recording...");
-            if (ImGui::Button("Stop Recording")) {
-                recorder->stopRecord();
-            }
-        } else {
-            ImGui::Text("Not Recording");
-            if (ImGui::Button("Start Recording")) {
-                recorder->startRecord(imageProvider->getFPS());
-            }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Save Image")) {
-            recorder->takeImage();
-        }
-        ImGui::End();
-
         // show next frame if available
         cv::Mat image;
         if (imageProvider->getImage(image)) {
@@ -249,24 +191,24 @@ int main(int argc, char** argv) {
             recorder->provideFrame(image);
             nv::imshow("tinycar_image:input", image);
 
-            // do some preprocessing
-            if (doLaneDetection) {
+            // run nn inference
+            if (nnRuntime != nullptr) {
                 cv::Mat input;
                 {
                     PROFILE_SCOPE("preprocessing");
                     // crop image to use only lower half
-                    input = image(cv::Rect(0, image.rows / 2, image.cols, image.rows / 2));
+                    input = image(cv::Rect(0, (int)image.rows * 0.3, image.cols, (int)image.rows * 0.7));
                     // resize image to input size
                     cv::resize(input, input, nnConfig->inputSize);
                     nv::imshow("nn:preprocessed", input);
                 }
 
                 {
-                    // PROFILE_SCOPE("inference");
-                    // if (nnRuntime->run(nnConfig->nnOutputRawBuffer, input) < 0) {
-                    //     Logger::error("Could not run model");
-                    //     return EXIT_FAILURE;
-                    // }
+                    PROFILE_SCOPE("inference");
+                    if (nnRuntime->run(nnConfig->nnOutputRawBuffer, input) < 0) {
+                        Logger::error("Could not run model");
+                        return EXIT_FAILURE;
+                    }
                 }
 
                 {
@@ -301,14 +243,58 @@ int main(int argc, char** argv) {
         bool reset = false;
         // add slider and button to config panel
         ImGui::Begin("Config");
+        //// RECORDER
+        ImGui::SeparatorText("Recorder"); 
+        if (recorder->isRecordingVideo()) {
+            ImGui::Text("Recording...");
+            if (ImGui::Button("Stop Recording")) {
+                recorder->stopRecord();
+            }
+        } else {
+            ImGui::Text("Not Recording");
+            if (ImGui::Button("Start Recording")) {
+                recorder->startRecord(imageProvider->getFPS());
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Save Image")) {
+            recorder->takeImage();
+        }
+        // PLAYBACK CONTROL
+        if (providerType == ProviderType::VIDEO) {
+            ImGui::SeparatorText("Video Playback Control");
+            // static cast provider to video provider
+            auto videoProvider = std::static_pointer_cast<FileVideoProvider>(imageProvider);
+            int frameCount = videoProvider->getVideoLength();
+            if (ImGui::Button("Play")) {
+                videoProvider->resume();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Pause")) {
+                videoProvider->stop();
+            }
+            if (ImGui::SliderInt("Timeline", &currentPlaybackSliderPosition, 0, frameCount)) {
+                videoProvider->gotoFrame(currentPlaybackSliderPosition);
+            }
+        }
+        // TINYACR CONTROL
+        if (providerType == ProviderType::TINYCAR) {
+            // read gamepad input
+            tinycarViewController->readGamepadInput();
+            tinycarViewController->sendControlMessage();
+            // show tinycar view controller
+            tinycarViewController->show();
+        }
+
+        ImGui::SeparatorText("Image Viewer");
         if (ImGui::Button("reset zoom")) {
             reset = true;
-            std::cout << "button pressed" << std::endl;
         }
         ImGui::End();
 
+
         // show annotation settings in config panel
-        nv::showSettings();
+        //nv::showSettings();
         nv::showProfiler();
         ImVec2 contentPos;
         if (nv::renderImageviewers(contentPos, reset)) {
