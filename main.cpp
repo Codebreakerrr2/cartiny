@@ -188,7 +188,11 @@ int main(int argc, char** argv) {
         cv::Mat image;
         if (imageProvider->getImage(image)) {
             currentPlaybackSliderPosition++;
-            recorder->provideFrame(image);
+            if (tinycarViewController != nullptr) {
+                recorder->provideFrame(image, tinycarViewController->getSteering(), tinycarViewController->getForward(), tinycarViewController->getReverse());
+            } else {
+                recorder->provideFrame(image);
+            }
             nv::imshow("tinycar_image:input", image);
 
             // run nn inference

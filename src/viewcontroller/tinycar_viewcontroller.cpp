@@ -3,6 +3,16 @@
 TinycarViewController::TinycarViewController(std::shared_ptr<Tinycar> tinycar): tinycar(tinycar) {
     gamepadAvailable = false;
     tinycar->registerTelemetryCallback(std::bind(&TinycarViewController::tinycarTelemetryCallback, this, std::placeholders::_1));
+    forward = 0.0f;
+    reverse = 0.0f;
+    steering = 0.0f;
+    blinkerLeft = false;
+    blinkerRight = false;
+    blinkerHazard = false;
+    blinkerOff = false;
+    lightOn = false;
+    lightOff = false;
+    fullBeam = false;
 }
 
 TinycarViewController::~TinycarViewController() {
@@ -12,13 +22,13 @@ TinycarViewController::~TinycarViewController() {
 void TinycarViewController::show() {
     //////// CONTROL
     ImGui::SeparatorText("Tinycar Control");
-    if (gamepadAvailable) {
-        showAxis("Forward", &forward, 0.0f, 1.0f);
-        showAxis("Reverse", &reverse, 0.0f, 1.0f);
-        showAxis("Steering", &steering, -1.0f, 1.0f);
-    } else {
+    if (!gamepadAvailable) {
         ImGui::Text("Gamepad not connected");
     }
+    showAxis("Forward", &forward, 0.0f, 1.0f);
+    showAxis("Reverse", &reverse, 0.0f, 1.0f);
+    showAxis("Steering", &steering, -1.0f, 1.0f);
+    //ImGui::InputFloat("Trim Steering", &trim_steering, 0.01f, 0.1f, "%.2f");
 
     ImGui::Text("Blinker");
     ImGui::SameLine();
@@ -28,7 +38,7 @@ void TinycarViewController::show() {
     ImGui::SameLine();
     blinkerHazard = ImGui::Button("Hazard");
     ImGui::SameLine();
-    blinkerOff = ImGui::Button("Off");
+    blinkerOff = ImGui::Button("Blinker Off");
 
     ImGui::Text("Lights");
     ImGui::SameLine();
@@ -67,29 +77,47 @@ void TinycarViewController::show() {
 
 void TinycarViewController::readGamepadInput() {
     // Axis values determine if gamepad is connected (since return value only indicates error)
-    int res = Gamepad::getForward(&forward);
-    res |= Gamepad::getBackward(&reverse);
-    res |= Gamepad::getSteering(&steering);
+    float local_forward, local_reverse, local_steering;
+    int res = Gamepad::getForward(&local_forward);
+    res |= Gamepad::getBackward(&local_reverse);
+    res |= Gamepad::getSteering(&local_steering);
     if (res == 0) {
         gamepadAvailable = true;
     } else {
         gamepadAvailable = false;
     }
 
-    // Buttons
-    // Gamepad buttons are true as long as they are pressed. We only want to read them once.
-    next = Gamepad::nextPressed() && !next;
-    prev = Gamepad::prevPressed() && !prev;
-    
-    blinkerLeft = Gamepad::blinkerLeftPressed() && !blinkerLeft;
-    blinkerRight = Gamepad::blinkerRightPressed() && !blinkerRight;
-    blinkerHazard = Gamepad::blinkerHazardPressed() && !blinkerHazard;
-    blinkerOff = Gamepad::blinkerOffPressed() && !blinkerOff;
-    
-    lightOn = Gamepad::lightOnPressed() && !lightOn;
-    lightOff = Gamepad::lightOffPressed() && !lightOff;
-    fullBeam = Gamepad::fullBeamPressed() && !fullBeam;
+    if (gamepadAvailable) {
+        forward = local_forward;
+        reverse = local_reverse;
+        steering = local_steering + trim_steering;
 
+        // Buttons
+        // Gamepad buttons are true as long as they are pressed. We only want to read them once.
+        next = Gamepad::nextPressed() && !next;
+        prev = Gamepad::prevPressed() && !prev;
+        
+        blinkerLeft = Gamepad::blinkerLeftPressed() && !blinkerLeft;
+        blinkerRight = Gamepad::blinkerRightPressed() && !blinkerRight;
+        blinkerHazard = Gamepad::blinkerHazardPressed() && !blinkerHazard;
+        blinkerOff = Gamepad::blinkerOffPressed() && !blinkerOff;
+        
+        lightOn = Gamepad::lightOnPressed() && !lightOn;
+        lightOff = Gamepad::lightOffPressed() && !lightOff;
+        fullBeam = Gamepad::fullBeamPressed() && !fullBeam;
+    }
+}
+
+float TinycarViewController::getForward() {
+    return forward;
+}
+
+float TinycarViewController::getReverse() {
+    return reverse;
+}
+
+float TinycarViewController::getSteering() {
+    return steering;
 }
 
 void TinycarViewController::sendControlMessage() {
@@ -102,7 +130,7 @@ void TinycarViewController::sendControlMessage() {
         tinycar->setMotorDutyCycle(0);
     }
     // gamepad steering [-1, 1] to [6500, 11500]
-    tinycar->setServoAngle((steering + 1.0f) * 2500 + 6500);
+    tinycar->setServoAngle((steering + 1.0f) * 3000 + 6000);
 
     if (blinkerLeft) {
         tinycar->setBlinkerLeft();

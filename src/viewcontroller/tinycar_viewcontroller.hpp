@@ -17,12 +17,17 @@ public:
     void readGamepadInput();
 
     void sendControlMessage();
+
+    float getForward();
+    float getReverse();
+    float getSteering();
 private:
     void showAxis(const char* name, float* value, float min, float max);
     void tinycarTelemetryCallback(TinycarTelemetry telemetry);
 
     // Input values
     float forward, reverse, steering;
+    float trim_steering;
 
     // light control values
     bool blinkerLeft, blinkerRight, blinkerHazard,blinkerOff,lightOn, lightOff, fullBeam, next, prev;
