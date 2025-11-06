@@ -90,6 +90,8 @@ ${IMGUI_DIR}/imgui_tables.cpp
 ${IMGUI_DIR}/imgui_widgets.cpp
 ${IMGUI_DIR}/backends/imgui_impl_glfw.cpp
 ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp
+        nn_wrappers/nn_opencv.cpp
+        nn_wrappers/nn_opencv.h
 )
 
 add_executable(tinycar_runtime ${SOURCES} ${IMGUI_SOURCES} ${TINYCAR_SOURCES})

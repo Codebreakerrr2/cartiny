@@ -18,6 +18,7 @@
 
 #include "nn_runtime.hpp"
 #include "backends/nn/nn_coreml.hpp"
+#include "nn_wrappers/nn_opencv.h"
 
 #include "viewcontroller/tinycar_viewcontroller.hpp"
 
@@ -51,6 +52,15 @@ typedef struct {
 } nn_config_t;
 
 ///////// PROPERTIES
+// --- YOLO ---
+std::shared_ptr<NNRuntime> yoloRuntime;
+std::shared_ptr<nn_config_t> yoloConfig;
+
+struct BoundingBox {
+    int x, y, width, height;
+    std::string label;
+    float confidence;
+};
 
 std::shared_ptr<Provider> imageProvider;
 std::shared_ptr<NNRuntime> nnRuntime;
@@ -60,6 +70,72 @@ std::shared_ptr<Tinycar> tinycar;
 
 // view controller
 std::unique_ptr<TinycarViewController> tinycarViewController;
+//yolo Parser
+#include <vector>
+#include <string>
+#include <opencv2/core.hpp>
+#include <algorithm>
+#include <iostream>
+
+
+
+/**
+ * Parser für YOLO-Ausgaben, der direkt mit Klassennamen arbeitet.
+ * @param output Zeiger auf den YOLO-Ausgabe-Array
+ * @param numBoxes Anzahl der Bounding-Box-Vorschläge
+ * @param numClasses Anzahl der Klassen
+ * @param frameSize Größe des Originalframes (zur Skalierung der Boxen)
+ * @param confThreshold Mindest-Schwelle für Score
+ * @param classNames Liste der Klassennamen, die berücksichtigt werden sollen
+ * @return Vektor von BoundingBox-Objekten
+ */
+std::vector<BoundingBox> parseYoloOutputWithNames(
+    float* output, int numBoxes, int numClasses, cv::Size frameSize,
+    float confThreshold,
+    const std::vector<std::string>& classNames
+) {
+    std::vector<BoundingBox> boxes;
+
+    for (int i = 0; i < numBoxes; i++) {
+        float* boxData = output + i * (5 + numClasses); // x, y, w, h, conf, class scores
+        float conf = boxData[4];
+        if (conf < confThreshold) continue;
+
+        // Finde die Klasse mit höchster Wahrscheinlichkeit
+        int classId = 0;
+        float maxClassProb = 0;
+        for (int c = 0; c < numClasses; c++) {
+            if (boxData[5 + c] > maxClassProb) {
+                maxClassProb = boxData[5 + c];
+                classId = c;
+            }
+        }
+
+        float score = conf * maxClassProb;
+        if (score < confThreshold) continue;
+
+        // Bounding Box: von center zu top-left
+        int x = static_cast<int>(boxData[0] - boxData[2] / 2);
+        int y = static_cast<int>(boxData[1] - boxData[3] / 2);
+        int w = static_cast<int>(boxData[2]);
+        int h = static_cast<int>(boxData[3]);
+
+        // Auf Frame-Größe clippen
+        x = std::max(0, std::min(x, frameSize.width - 1));
+        y = std::max(0, std::min(y, frameSize.height - 1));
+        w = std::min(w, frameSize.width - x);
+        h = std::min(h, frameSize.height - y);
+
+        // Wenn die Klasse in classNames enthalten ist, speichern
+        if (classId < classNames.size()) {
+            boxes.push_back({x, y, w, h, classNames[classId], score});
+        }
+    }
+
+    return boxes;
+}
+
+
 
 char* getCmdOption(char ** begin, char ** end, const std::string& option) {
     char** itr = std::find(begin, end, option);
@@ -101,9 +177,40 @@ int parseProcessArguments(int argc, char** argv) {
         std::cout << "  -m <model>          Path to model file" << std::endl;
         std::cout << "  -t <hostname/ip>    Hostname of tinycar" << std::endl;
         std::cout << "  -h                  Show this help" << std::endl;
+        std::cout << "  -yolo <model>       Path to Model file yolo, must be .onnx, otherwise change the Wrapper ""nn_opencv""!!" << std::endl;
         return EXIT_FAILURE;
     }
-    
+    // YOLO-Modell laden
+    char* yolo_model_path = getCmdOption(argv, argv + argc, "-yolo");
+    if (yolo_model_path) {
+        std::string model_file = yolo_model_path;
+        std::string ext = model_file.substr(model_file.find_last_of(".") + 1);
+        if (ext == "mlmodel" || ext == "mlpackage" || ext == "onnx") {
+            Logger::info("Using YOLO model");
+
+            if (ext == "onnx") {
+                // OpenCV DNN backend verwenden
+                yoloRuntime = std::make_shared<NNOpenCV>();
+            } else {
+                // CoreML Backend verwenden
+                yoloRuntime = std::make_shared<NNCoreML>();
+            }
+
+            if (yoloRuntime->loadModel(model_file) < 0) {
+                Logger::error("Could not load YOLO model");
+                return EXIT_FAILURE;
+            }
+
+            yoloConfig = std::make_shared<nn_config_t>();
+            yoloConfig->inputSize = yoloRuntime->getInputSize();
+        } else {
+            Logger::error("YOLO model file extension not supported");
+            return EXIT_FAILURE;
+        }
+
+    }
+
+
     ///// set provider
     // parse image or video file (offline testing)
     char* file_path = getCmdOption(argv, argv + argc, "-f");
@@ -180,143 +287,208 @@ int main(int argc, char** argv) {
     // only used for video provider
     int currentPlaybackSliderPosition = 0;
 
-    // main loop
-    // Loop sections: Tinycar Control, Video Playback Control, NN Execution
-    while (!glfwWindowShouldClose(window)) {
-        frameStart();
-        // show next frame if available
-        cv::Mat image;
-        if (imageProvider->getImage(image)) {
-            currentPlaybackSliderPosition++;
-            if (tinycarViewController != nullptr) {
-                recorder->provideFrame(image, tinycarViewController->getSteering(), tinycarViewController->getForward(), tinycarViewController->getReverse());
-            } else {
-                recorder->provideFrame(image);
-            }
-            nv::imshow("tinycar_image:input", image);
+    // welche Klasse yolo boundboxen soll
+    std::vector<std::string> allowedClasses = {
+        "person", "bicycle", "car", "motorbike", "aeroplane",
+        "bus", "train", "truck", "boat", "traffic light"
+    };
 
-            // run nn inference
-            if (nnRuntime != nullptr) {
-                cv::Mat input;
-                {
-                    PROFILE_SCOPE("preprocessing");
-                    // crop image to use only lower half
-                    input = image(cv::Rect(0, (int)image.rows * 0.3, image.cols, (int)image.rows * 0.7));
-                    // resize image to input size
-                    cv::resize(input, input, nnConfig->inputSize);
-                    nv::imshow("nn:preprocessed", input);
-                }
 
-                {
-                    PROFILE_SCOPE("inference");
-                    if (nnRuntime->run(nnConfig->nnOutputRawBuffer, input) < 0) {
-                        Logger::error("Could not run model");
-                        return EXIT_FAILURE;
-                    }
-                }
 
-                {
-                    PROFILE_SCOPE("raw output split");
-                    // debug output window, for each channel one cv::Mat
-                    for (int c = 0; c < 7; c++) {
-                        int y = 0;
-                        for (int i = c; i < 7 * nnConfig->inputSize.width * nnConfig->inputSize.height; i = i + 7) {
-                            //outputMats[c].data[y] = outputRawBuffer[i];
-                            nnConfig->outputMats[c].data[y] = nnConfig->nnOutputRawBuffer[i] * 255;
-                            y++;
-                        }
-                        nv::imshow("nn_raw_output:ch" + std::to_string(c), nnConfig->outputMats[c]);
-                    }
-                }
 
-                {
-                    PROFILE_SCOPE("output merge");
-                    cv::Mat combined(nnConfig->inputSize, CV_8UC3, cv::Scalar(0, 0, 0));  // Initialize to black
+// main loop
+// Loop sections: Tinycar Control, Video Playback Control, NN Execution + YOLO Fusion
+while (!glfwWindowShouldClose(window)) {
+    frameStart();
 
-                    for (int c = 0; c < 7; c++) {  // Change this to the number of channels you have
-                        cv::Mat mask;  // Threshold your mask here
-                        cv::threshold(nnConfig->outputMats[c], mask, 150, 255, cv::THRESH_BINARY);
-                        combined.setTo(channel_color_lookup[c], mask);  // Set the color of the pixels in the mask
-                    }
-                    
-                    nv::imshow("nn:output", combined);
-                }
-            }
-        }
-
-        bool reset = false;
-        // add slider and button to config panel
-        ImGui::Begin("Config");
-        //// RECORDER
-        ImGui::SeparatorText("Recorder"); 
-        if (recorder->isRecordingVideo()) {
-            ImGui::Text("Recording...");
-            if (ImGui::Button("Stop Recording")) {
-                recorder->stopRecord();
-            }
+    cv::Mat image;
+    if (imageProvider->getImage(image)) {
+        currentPlaybackSliderPosition++;
+        if (tinycarViewController != nullptr) {
+            recorder->provideFrame(image, tinycarViewController->getSteering(),
+                                   tinycarViewController->getForward(), tinycarViewController->getReverse());
         } else {
-            ImGui::Text("Not Recording");
-            if (ImGui::Button("Start Recording")) {
-                recorder->startRecord(imageProvider->getFPS());
-            }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Save Image")) {
-            recorder->takeImage();
-        }
-        // PLAYBACK CONTROL
-        if (providerType == ProviderType::VIDEO) {
-            ImGui::SeparatorText("Video Playback Control");
-            // static cast provider to video provider
-            auto videoProvider = std::static_pointer_cast<FileVideoProvider>(imageProvider);
-            int frameCount = videoProvider->getVideoLength();
-            if (ImGui::Button("Play")) {
-                videoProvider->resume();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Pause")) {
-                videoProvider->stop();
-            }
-            if (ImGui::SliderInt("Timeline", &currentPlaybackSliderPosition, 0, frameCount)) {
-                videoProvider->gotoFrame(currentPlaybackSliderPosition);
-            }
-        }
-        // TINYACR CONTROL
-        if (providerType == ProviderType::TINYCAR) {
-            // read gamepad input
-            tinycarViewController->readGamepadInput();
-            tinycarViewController->sendControlMessage();
-            // show tinycar view controller
-            tinycarViewController->show();
+            recorder->provideFrame(image);
         }
 
-        ImGui::SeparatorText("Image Viewer");
-        if (ImGui::Button("reset zoom")) {
-            reset = true;
+        nv::imshow("tinycar_image:input", image);
+
+        cv::Mat displayImage = image.clone();
+
+        // ---------------------------
+        // YOLO INFERENCE
+        // ---------------------------
+
+
+       if (yoloRuntime) {
+    cv::Mat yoloInput;
+    cv::resize(image, yoloInput, yoloConfig->inputSize);
+
+    // Forward Pass
+    std::vector<float> outputBuffer(84 * 8400);  // YOLOv8 typical output shape
+;
+    if (yoloRuntime->run(outputBuffer.data(), yoloInput) >= 0) {
+
+        // In Matrix konvertieren
+        cv::Mat output(1, static_cast<int>(outputBuffer.size()), CV_32F, outputBuffer.data());
+
+        // YOLOv8 Output: [1, 84, 8400]
+        int dims = 3;
+        int sizes[] = {1, 84, 8400};
+        output = output.reshape(1, 84);
+        cv::Mat transposed;
+        cv::transpose(output, transposed); // [8400, 84]
+
+        std::vector<cv::Rect> boxes;
+        std::vector<float> confidences;
+        std::vector<int> classIds;
+
+        for (int i = 0; i < transposed.rows; i++) {
+            float* data = transposed.ptr<float>(i);
+            float x = data[0];
+            float y = data[1];
+            float w = data[2];
+            float h = data[3];
+
+            cv::Mat scores = transposed.row(i).colRange(4, 84);
+            cv::Point classIdPoint;
+            double confidence;
+            minMaxLoc(scores, 0, &confidence, 0, &classIdPoint);
+
+            if (confidence > 0.3) {
+                int left = int((x - 0.5 * w) * image.cols / 640);
+                int top = int((y - 0.5 * h) * image.rows / 640);
+                int width = int(w * image.cols / 640);
+                int height = int(h * image.rows / 640);
+
+                boxes.push_back(cv::Rect(left, top, width, height));
+                confidences.push_back((float)confidence);
+                classIds.push_back(classIdPoint.x);
+            }
         }
-        ImGui::End();
 
+        // NMS
+        std::vector<int> indices;
+        cv::dnn::NMSBoxes(boxes, confidences, 0.5, 0.4, indices);
 
-        // show annotation settings in config panel
-        //nv::showSettings();
-        nv::showProfiler();
-        ImVec2 contentPos;
-        if (nv::renderImageviewers(contentPos, reset)) {
-            std::cout << "click on: (" << contentPos.x << ", " << contentPos.y << ")" << std::endl;
+        for (int idx : indices) {
+            cv::Rect box = boxes[idx];
+            std::string label = allowedClasses[std::min(classIds[idx], (int)allowedClasses.size() - 1)];
+            float confidence = confidences[idx];
+
+            cv::rectangle(displayImage, box, cv::Scalar(0, 255, 0), 2);
+            cv::putText(displayImage,
+                        label + " " + cv::format("%.2f", confidence),
+                        cv::Point(box.x, box.y - 5),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.5,
+                        cv::Scalar(0, 255, 0), 1);
         }
 
-        frameEnd(window);
+    }
+}
+
+
+        // ---------------------------
+        // SEGMENTATION NN INFERENCE
+        // ---------------------------
+        if (nnRuntime != nullptr) {
+            cv::Mat input;
+            {
+                PROFILE_SCOPE("nn_preprocessing");
+                cv::resize(image, input, nnConfig->inputSize);
+
+                nv::imshow("nn:preprocessed", input);
+            }
+
+            {
+                PROFILE_SCOPE("nn_inference");
+                if (nnRuntime->run(nnConfig->nnOutputRawBuffer, input) < 0) {
+                    Logger::error("Could not run segmentation model");
+                    return EXIT_FAILURE;
+                }
+            }
+
+            {
+                PROFILE_SCOPE("nn_output_merge");
+                cv::Mat combined(nnConfig->inputSize, CV_8UC3, cv::Scalar(0, 0, 0));
+                for (int c = 0; c < 7; c++) {
+                    int y = 0;
+                    for (int i = c; i < 7 * nnConfig->inputSize.width * nnConfig->inputSize.height; i += 7) {
+                        nnConfig->outputMats[c].data[y] = nnConfig->nnOutputRawBuffer[i] * 255;
+                        y++;
+                    }
+                    cv::Mat mask;
+                    cv::threshold(nnConfig->outputMats[c], mask, 150, 255, cv::THRESH_BINARY);
+                    combined.setTo(channel_color_lookup[c], mask);
+                }
+
+                cv::resize(combined, combined, image.size());
+                cv::addWeighted(displayImage, 0.7, combined, 0.3, 0, displayImage);
+            }
+        }
+
+        // ---------------------------
+        // SHOW RESULT
+        // ---------------------------
+        nv::imshow("Fusion Output (YOLO + NN)", displayImage);
     }
 
-    // save debug annotation states
-    nv::DrawList::getInstance().saveState();
-    // cleanup
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplGlfw_Shutdown();
-    ImGui::DestroyContext();
+    bool reset = false;
 
-    glfwDestroyWindow(window);
-    glfwTerminate();
+    // ---------------------------
+    // CONFIG PANEL (same as before)
+    // ---------------------------
+    ImGui::Begin("Config");
+    ImGui::SeparatorText("Recorder");
+    if (recorder->isRecordingVideo()) {
+        ImGui::Text("Recording...");
+        if (ImGui::Button("Stop Recording")) recorder->stopRecord();
+    } else {
+        ImGui::Text("Not Recording");
+        if (ImGui::Button("Start Recording")) recorder->startRecord(imageProvider->getFPS());
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Save Image")) recorder->takeImage();
 
-    return 0;
+    // Video control
+    if (providerType == ProviderType::VIDEO) {
+        ImGui::SeparatorText("Video Playback Control");
+        auto videoProvider = std::static_pointer_cast<FileVideoProvider>(imageProvider);
+        int frameCount = videoProvider->getVideoLength();
+        if (ImGui::Button("Play")) videoProvider->resume();
+        ImGui::SameLine();
+        if (ImGui::Button("Pause")) videoProvider->stop();
+        if (ImGui::SliderInt("Timeline", &currentPlaybackSliderPosition, 0, frameCount))
+            videoProvider->gotoFrame(currentPlaybackSliderPosition);
+    }
+
+    // Tinycar control
+    if (providerType == ProviderType::TINYCAR) {
+        tinycarViewController->readGamepadInput();
+        tinycarViewController->sendControlMessage();
+        tinycarViewController->show();
+    }
+
+    ImGui::SeparatorText("Image Viewer");
+    if (ImGui::Button("reset zoom")) reset = true;
+    ImGui::End();
+
+    nv::showProfiler();
+    ImVec2 contentPos;
+    if (nv::renderImageviewers(contentPos, reset)) {
+        std::cout << "click on: (" << contentPos.x << ", " << contentPos.y << ")" << std::endl;
+    }
+
+    frameEnd(window);
+}
+
+// save debug annotation states
+nv::DrawList::getInstance().saveState();
+ImGui_ImplOpenGL3_Shutdown();
+ImGui_ImplGlfw_Shutdown();
+ImGui::DestroyContext();
+
+glfwDestroyWindow(window);
+glfwTerminate();
+return 0;
 }
